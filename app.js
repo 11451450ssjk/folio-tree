@@ -684,17 +684,25 @@ function showResultActions(kind) {
     shareButton.disabled = !ready;
     const againButton = createActionButton("↻", "pill round", () => resetToEditor(true));
     againButton.setAttribute("aria-label", "再写一封");
-    ui.resultActions.append(shareButton, againButton);
+    const shakeButton = createActionButton("摇一摇", "pill", shakeLeaves);
+    ui.resultActions.append(shareButton, shakeButton, againButton);
     if (!ready && state.shareState === "idle") queueMicrotask(prepareShareLink);
   } else {
+    const shakeButton = createActionButton("摇一摇", "pill", shakeLeaves);
     const regrowButton = createActionButton("Regrow", "pill", regrowTree);
     const writeButton = document.createElement("a");
     writeButton.className = "pill";
     writeButton.href = "/";
     writeButton.target = "_top";
     writeButton.textContent = "Write";
-    ui.resultActions.append(regrowButton, writeButton);
+    ui.resultActions.append(shakeButton, regrowButton, writeButton);
   }
+}
+
+async function shakeLeaves() {
+  clearMessages();
+  await stage.requestMotionOnGesture();
+  stage.triggerShake();
 }
 
 function fileToDataUrl(file) {
@@ -918,7 +926,8 @@ async function buildDpasteLink() {
   if (!crypto?.subtle) throw new Error("web-crypto-unavailable");
   const keyBytes = crypto.getRandomValues(new Uint8Array(16));
   const keyHex = bytesToHex(keyBytes);
-  const encrypted = await encryptPayload(cardPayload(), keyBytes);
+  const compact = bytesToBase64Url(buildCompactCardBytes());
+  const encrypted = await encryptPayload({ v: 2, compact }, keyBytes);
   const form = new URLSearchParams({
     content: JSON.stringify(encrypted),
     expiry_days: "365",
@@ -1062,6 +1071,7 @@ class FolioStage {
     this.effects = null;
     this.raf = 0;
     this.lastTime = performance.now();
+    this.lastRenderTime = 0;
     this.pointer = { active: false, x: 0, y: 0, previousX: 0, previousY: 0, energy: 0 };
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.motionBound = false;
@@ -1077,7 +1087,9 @@ class FolioStage {
   resize() {
     this.width = innerWidth;
     this.height = window.visualViewport?.height || innerHeight;
-    this.dpr = Math.min(2, devicePixelRatio || 1);
+    // Phones often report DPR 3. Rendering millions of backing pixels every
+    // frame made the opening animation stutter, while 1.35 still looks crisp.
+    this.dpr = Math.min(1.35, devicePixelRatio || 1);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
     this.canvas.style.width = `${this.width}px`;
@@ -1100,19 +1112,9 @@ class FolioStage {
     const context = this.context;
     context.save();
     context.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    const gradient = context.createRadialGradient(
-      this.width * 0.5,
-      this.height * 0.42,
-      Math.min(this.width, this.height) * 0.05,
-      this.width * 0.5,
-      this.height * 0.42,
-      Math.max(this.width, this.height) * 0.76,
-    );
-    gradient.addColorStop(0, "#f4f5f6");
-    gradient.addColorStop(0.55, "#e3e5e7");
-    gradient.addColorStop(1, "#d2d5d8");
-    context.fillStyle = gradient;
-    context.fillRect(0, 0, this.width, this.height);
+    // The radial background now lives in CSS and is painted once by the
+    // browser. Each animation frame only clears the transparent canvas.
+    context.clearRect(0, 0, this.width, this.height);
     context.restore();
   }
 
@@ -1133,7 +1135,9 @@ class FolioStage {
           acceleration.z || 0,
         );
         const now = performance.now();
-        if (magnitude > 24 && now - this.lastShake > 1500) {
+        const difference = Math.abs(magnitude - (this.lastMagnitude || magnitude));
+        this.lastMagnitude = magnitude;
+        if ((magnitude > 20 || difference > 8.5) && now - this.lastShake > 1300) {
           this.lastShake = now;
           this.scatterAll("shake");
         }
@@ -1261,7 +1265,7 @@ class FolioStage {
     const random = mulberry32(seed ^ 0x85ebca6b);
     const geometry = this.getTreeGeometry();
     const layout = getLayout();
-    const particleCount = Math.round(clamp((geometry.canopyWidth * geometry.span) / 148, 1120, 1760));
+    const particleCount = Math.round(clamp((geometry.canopyWidth * geometry.span) / 165, 980, 1550));
     const particles = [];
     const branches = [];
     const palette = state.palette.length ? state.palette : SAMPLE_DEFS[0].palette;
@@ -1363,7 +1367,7 @@ class FolioStage {
       } else {
         const lobe = lobes[Math.floor(random() * lobes.length)];
         const angle = random() * TAU;
-        const radius = Math.sqrt(random());
+        const radius = Math.pow(random(), 0.68);
         const nx = lobe[0] + Math.cos(angle) * radius * lobe[2];
         const ny = lobe[1] + Math.sin(angle) * radius * lobe[3];
         if (nx < 0.025 || nx > 0.975 || ny < 0.015 || ny > 0.66) continue;
@@ -1398,7 +1402,7 @@ class FolioStage {
 
       const size = isGround
         ? clamp(geometry.column * 0.011 * (0.58 + random() * 0.84), 2.7, 7.2)
-        : clamp(geometry.column * 0.0145 * (0.56 + random() * 0.85), 3.5, 8.6);
+        : clamp(geometry.column * 0.0152 * (0.56 + random() * 0.85), 3.8, 9.2);
       const moundX = geometry.cx + (random() - 0.5) * geometry.canopyWidth * 0.76;
       const moundEdge = Math.abs((moundX - geometry.cx) / (geometry.canopyWidth * 0.38));
       const heapY =
@@ -1430,11 +1434,24 @@ class FolioStage {
       });
     }
 
+    const leafGroups = [];
+    const groupMap = new Map();
+    for (const particle of particles) {
+      let group = groupMap.get(particle.treeColor);
+      if (!group) {
+        group = { color: particle.treeColor, particles: [] };
+        groupMap.set(particle.treeColor, group);
+        leafGroups.push(group);
+      }
+      group.particles.push(particle);
+    }
+
     this.effects = {
       seed,
       random,
       geometry,
       particles,
+      leafGroups,
       branches,
       gusts: [],
       machine: null,
@@ -1528,6 +1545,23 @@ class FolioStage {
     }
   }
 
+  triggerShake() {
+    if (this.phase === "whole") {
+      ui.editLayer.hidden = true;
+      ui.resultLayer.hidden = true;
+      ui.cardShell.classList.remove("flipped", "peek", "writing");
+      this.prepareEffects();
+      for (const particle of this.effects.particles) {
+        particle.x = particle.targetX;
+        particle.y = particle.targetY;
+        particle.color = particle.treeColor;
+      }
+      this.phase = "tree";
+      state.phase = "tree";
+    }
+    if (this.phase === "tree") this.scatterAll("shake");
+  }
+
   startPhotoReturn() {
     if (!this.effects) return;
     this.phase = "formingPhoto";
@@ -1609,6 +1643,25 @@ class FolioStage {
 
   drawLeaves(context, now, photoColors = false) {
     const effects = this.effects;
+    if (this.phase === "tree") {
+      // Group rectangles by palette color, reducing thousands of fill-style
+      // changes per frame to roughly one per shade.
+      for (const group of effects.leafGroups) {
+        context.fillStyle = group.color;
+        for (const particle of group.particles) {
+          const flutter = Math.sin(now * 0.0018 + particle.phase) * 0.1;
+          const width = particle.size * (0.9 + flutter);
+          const height = particle.size * particle.stretch * (0.9 - flutter * 0.3);
+          context.fillRect(
+            particle.x - width / 2,
+            particle.y - height / 2,
+            width,
+            height,
+          );
+        }
+      }
+      return;
+    }
     for (const particle of effects.particles) {
       if (particle.visible === false) continue;
       context.fillStyle = particle.color;
@@ -1790,6 +1843,20 @@ class FolioStage {
   updateTree(now, delta) {
     const effects = this.effects;
     for (const particle of effects.particles) {
+      const restX = Math.abs(particle.targetX - particle.x);
+      const restY = Math.abs(particle.targetY - particle.y);
+      if (
+        restX < 0.08 &&
+        restY < 0.08 &&
+        Math.abs(particle.vx) < 0.002 &&
+        Math.abs(particle.vy) < 0.002
+      ) {
+        particle.x = particle.targetX;
+        particle.y = particle.targetY;
+        particle.vx = 0;
+        particle.vy = 0;
+        continue;
+      }
       const spring = 0.018 * delta;
       const damping = Math.pow(0.925, delta);
       particle.vx += (particle.targetX - particle.x) * spring;
@@ -1857,6 +1924,11 @@ class FolioStage {
   }
 
   frame(now) {
+    if (now - this.lastRenderTime < 30) {
+      this.raf = requestAnimationFrame(this.frame);
+      return;
+    }
+    this.lastRenderTime = now;
     const delta = clamp((now - this.lastTime) / 16.667, 0.25, 2.5);
     this.lastTime = now;
     this.drawBackground();
@@ -2168,7 +2240,11 @@ async function bootReceiver() {
       const response = await fetch(`https://dpaste.com/${hosted[1]}.txt`, { cache: "no-store" });
       if (!response.ok) throw new Error("missing");
       const envelope = JSON.parse((await response.text()).trim());
-      const payload = await decryptPayload(envelope, hexToBytes(hosted[2]));
+      const decoded = await decryptPayload(envelope, hexToBytes(hosted[2]));
+      const payload =
+        decoded?.v === 2 && typeof decoded.compact === "string"
+          ? decodeCompactCard(base64UrlToBytes(decoded.compact))
+          : decoded;
       await loadPayload(payload, "portable");
     } catch (error) {
       console.error("could not open the hosted letter", error);
