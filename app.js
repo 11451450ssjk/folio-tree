@@ -1045,7 +1045,7 @@ class FolioStage {
     const random = mulberry32(seed ^ 0x85ebca6b);
     const geometry = this.getTreeGeometry();
     const layout = getLayout();
-    const particleCount = Math.round(clamp((geometry.canopyWidth * geometry.span) / 126, 1250, 2050));
+    const particleCount = Math.round(clamp((geometry.canopyWidth * geometry.span) / 148, 1120, 1760));
     const particles = [];
     const branches = [];
     const palette = state.palette.length ? state.palette : SAMPLE_DEFS[0].palette;
@@ -1101,23 +1101,25 @@ class FolioStage {
       -Math.PI / 2 - 0.02,
       geometry.span * 0.19,
       Math.max(7, geometry.column * 0.022),
-      7,
+      8,
     );
     branches.forEach((item, index) => {
       item.progress = index / Math.max(1, branches.length);
     });
 
     const left = geometry.cx - geometry.canopyWidth / 2;
+    // Separate overlapping lobes give the silhouette the stepped, open-bottom
+    // crown from the reference. A single large oval made the foliage look like
+    // a round particle blob and buried almost every branch behind the leaves.
     const lobes = [
-      [0.5, 0.2, 0.24, 0.15],
-      [0.31, 0.32, 0.24, 0.16],
-      [0.69, 0.32, 0.24, 0.16],
-      [0.5, 0.37, 0.3, 0.2],
-      [0.21, 0.46, 0.2, 0.15],
-      [0.79, 0.46, 0.2, 0.15],
-      [0.33, 0.57, 0.23, 0.13],
-      [0.67, 0.57, 0.23, 0.13],
-      [0.5, 0.55, 0.25, 0.13],
+      [0.5, 0.19, 0.205, 0.135],
+      [0.325, 0.31, 0.205, 0.145],
+      [0.675, 0.31, 0.205, 0.145],
+      [0.5, 0.35, 0.235, 0.17],
+      [0.225, 0.45, 0.18, 0.12],
+      [0.775, 0.45, 0.18, 0.12],
+      [0.34, 0.535, 0.165, 0.095],
+      [0.66, 0.535, 0.165, 0.095],
     ];
     const photoWidth = layout.cardWidth - 18;
     const photoHeight = (layout.cardWidth - 18) / CARD_ASPECT - 18;
@@ -1148,7 +1150,10 @@ class FolioStage {
         const radius = Math.sqrt(random());
         const nx = lobe[0] + Math.cos(angle) * radius * lobe[2];
         const ny = lobe[1] + Math.sin(angle) * radius * lobe[3];
-        if (nx < 0.025 || nx > 0.975 || ny < 0.015 || ny > 0.72) continue;
+        if (nx < 0.025 || nx > 0.975 || ny < 0.015 || ny > 0.66) continue;
+        // Keep a real opening around the lower trunk instead of filling the
+        // whole bottom centre into a ball.
+        if (ny > 0.45 && Math.abs(nx - 0.5) < 0.105 && random() > 0.08) continue;
         targetX = left + nx * geometry.canopyWidth;
         targetY = geometry.topY + ny * geometry.span;
         verticalPosition = ny;
@@ -1373,6 +1378,7 @@ class FolioStage {
     context.lineCap = "round";
     context.lineJoin = "round";
     context.strokeStyle = "#282a2e";
+    context.globalAlpha *= 0.94;
     for (const item of effects.branches) {
       if (item.progress > progress) break;
       const local = clamp((progress - item.progress) * 10, 0, 1);
@@ -1695,8 +1701,10 @@ class FolioStage {
       }
     } else if (this.phase === "tree") {
       this.updateTree(now, delta);
-      this.drawTreeBranches(context, 1);
       this.drawLeaves(context, now);
+      // Branches sit above the foliage in the finished illustration so the
+      // trunk, forks and fine twigs remain readable through dense clusters.
+      this.drawTreeBranches(context, 1);
       this.drawGusts(context, now);
       for (const leaf of this.ambient) {
         context.save();
@@ -1708,8 +1716,8 @@ class FolioStage {
       }
     } else if (this.phase === "scatter") {
       this.updateScatter(now, delta);
-      this.drawTreeBranches(context, 1);
       this.drawLeaves(context, now);
+      this.drawTreeBranches(context, 1);
       this.drawGusts(context, now);
     } else if (this.phase === "formingPhoto") {
       this.updateFormingPhoto(now, delta);
