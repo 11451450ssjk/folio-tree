@@ -111,6 +111,8 @@ const state = {
   seed: 1,
   sentUrl: "",
   shareState: "idle",
+  sharePromise: null,
+  sessionId: 0,
   solved: false,
 };
 
@@ -624,11 +626,13 @@ function toggleWholeCard() {
 }
 
 function resetToEditor(loadFirstSample = false) {
+  state.sessionId += 1;
   state.phase = "edit";
   state.role = "sender";
   state.cardId = "";
   state.sentUrl = "";
   state.shareState = "idle";
+  state.sharePromise = null;
   state.solved = false;
   state.writing = false;
   state.side = "front";
@@ -671,15 +675,17 @@ function showResultActions(kind) {
   ui.resultActions.replaceChildren();
   ui.resultLayer.hidden = false;
   if (kind === "sender") {
+    const ready = Boolean(state.sentUrl);
     const shareButton = createActionButton(
-      state.shareState === "sending" ? "正在寄出…" : "Share",
+      ready ? "Share" : "正在准备…",
       "pill strong",
       shareCard,
     );
-    shareButton.disabled = state.shareState === "sending";
+    shareButton.disabled = !ready;
     const againButton = createActionButton("↻", "pill round", () => resetToEditor(true));
     againButton.setAttribute("aria-label", "再写一封");
     ui.resultActions.append(shareButton, againButton);
+    if (!ready && state.shareState === "idle") queueMicrotask(prepareShareLink);
   } else {
     const regrowButton = createActionButton("Regrow", "pill", regrowTree);
     const writeButton = document.createElement("a");
@@ -908,6 +914,63 @@ async function buildShortLink() {
   return `${location.origin}/c/${result.id}#${keyHex}`;
 }
 
+async function buildDpasteLink() {
+  if (!crypto?.subtle) throw new Error("web-crypto-unavailable");
+  const keyBytes = crypto.getRandomValues(new Uint8Array(16));
+  const keyHex = bytesToHex(keyBytes);
+  const encrypted = await encryptPayload(cardPayload(), keyBytes);
+  const form = new URLSearchParams({
+    content: JSON.stringify(encrypted),
+    expiry_days: "365",
+  });
+  const response = await fetch("https://dpaste.com/api/v2/", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: form,
+  });
+  if (!response.ok) throw new Error(`paste-service-${response.status}`);
+  const shortUrl = (await response.text()).trim();
+  const pasteId = shortUrl.match(/\/([A-Za-z0-9]+)$/)?.[1];
+  if (!pasteId) throw new Error("bad-paste-response");
+  return `${location.origin}${location.pathname}#d=${pasteId}.${keyHex}`;
+}
+
+async function prepareShareLink() {
+  if (state.sentUrl) return state.sentUrl;
+  if (state.sharePromise) return state.sharePromise;
+  const sessionId = state.sessionId;
+  state.shareState = "sending";
+  showResultActions("sender");
+  state.sharePromise = (async () => {
+    let url = "";
+    try {
+      if (location.hostname.endsWith("github.io")) {
+        url = await buildDpasteLink();
+      } else {
+        try {
+          url = await buildShortLink();
+        } catch (error) {
+          console.warn("local short link unavailable, using encrypted paste", error);
+          url = await buildDpasteLink();
+        }
+      }
+    } catch (error) {
+      console.warn("short sharing unavailable, falling back to compact URL", error);
+      url = buildPortableLink();
+    }
+    if (sessionId !== state.sessionId) return url;
+    state.sentUrl = url;
+    state.shareState = "sent";
+    showResultActions("sender");
+    return url;
+  })();
+  try {
+    return await state.sharePromise;
+  } finally {
+    state.sharePromise = null;
+  }
+}
+
 function buildPortableLink() {
   const bytes = buildCompactCardBytes();
   return `${location.href.split("#")[0]}#card=${bytesToBase64Url(bytes)}`;
@@ -957,21 +1020,13 @@ async function openNativeShare(url) {
 }
 
 async function shareCard() {
-  if (state.shareState === "sending") return;
+  if (!state.sentUrl) return;
   const mobile = isMobileDevice();
-  let url = state.sentUrl;
+  const url = state.sentUrl;
 
-  // iOS and Android require navigator.share() to be reached synchronously from
-  // the tap. Building the compact URL is synchronous, so the share sheet opens
-  // before mobile browsers expire the user gesture.
-  if (!url && mobile) {
-    url = buildPortableLink();
-    state.sentUrl = url;
-    state.shareState = "sent";
-    showResultActions("sender");
-  }
-
-  if (url && mobile) {
+  // The short URL is prepared before the button becomes active, so this call
+  // reaches navigator.share() synchronously within the mobile tap gesture.
+  if (mobile) {
     const shared = await openNativeShare(url);
     if (shared) return;
     const copied = await copyLink(url);
@@ -980,24 +1035,6 @@ async function shareCard() {
     return;
   }
 
-  if (url) {
-    const copied = await copyLink(url);
-    if (copied) showFloating("note", "链接已复制，发给朋友吧");
-    else showManualLink(url);
-    return;
-  }
-
-  state.shareState = "sending";
-  showResultActions("sender");
-  try {
-    url = await buildShortLink();
-  } catch (error) {
-    console.warn("short link service unavailable, using portable link", error);
-    url = buildPortableLink();
-  }
-  state.sentUrl = url;
-  state.shareState = "sent";
-  showResultActions("sender");
   const copied = await copyLink(url);
   if (copied) showFloating("note", "链接已复制，发给朋友吧");
   else showManualLink(url);
@@ -2121,6 +2158,24 @@ async function bootReceiver() {
       ui.waiting.hidden = true;
       ui.missingPanel.hidden = false;
       ui.missingText.textContent = "这封信找不到了";
+    }
+    return;
+  }
+
+  const hosted = location.hash.match(/^#d=([A-Za-z0-9]+)\.([0-9a-f]{32})$/i);
+  if (hosted) {
+    try {
+      const response = await fetch(`https://dpaste.com/${hosted[1]}.txt`, { cache: "no-store" });
+      if (!response.ok) throw new Error("missing");
+      const envelope = JSON.parse((await response.text()).trim());
+      const payload = await decryptPayload(envelope, hexToBytes(hosted[2]));
+      await loadPayload(payload, "portable");
+    } catch (error) {
+      console.error("could not open the hosted letter", error);
+      ui.waiting.hidden = true;
+      ui.missingPanel.hidden = false;
+      ui.missingText.textContent =
+        error instanceof TypeError ? "没打开，检查一下网络" : "这封信找不到了";
     }
     return;
   }
