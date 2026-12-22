@@ -86,6 +86,12 @@ a {
   position: fixed;
   inset: 0;
   isolation: isolate;
+  background: radial-gradient(
+    ellipse at 50% 42%,
+    #f4f5f6,
+    #e3e5e7 55%,
+    #d2d5d8 100%
+  );
 }
 
 .stage {
