@@ -684,25 +684,17 @@ function showResultActions(kind) {
     shareButton.disabled = !ready;
     const againButton = createActionButton("↻", "pill round", () => resetToEditor(true));
     againButton.setAttribute("aria-label", "再写一封");
-    const shakeButton = createActionButton("摇一摇", "pill", shakeLeaves);
-    ui.resultActions.append(shareButton, shakeButton, againButton);
+    ui.resultActions.append(shareButton, againButton);
     if (!ready && state.shareState === "idle") queueMicrotask(prepareShareLink);
   } else {
-    const shakeButton = createActionButton("摇一摇", "pill", shakeLeaves);
     const regrowButton = createActionButton("Regrow", "pill", regrowTree);
     const writeButton = document.createElement("a");
     writeButton.className = "pill";
     writeButton.href = "/";
     writeButton.target = "_top";
     writeButton.textContent = "Write";
-    ui.resultActions.append(shakeButton, regrowButton, writeButton);
+    ui.resultActions.append(regrowButton, writeButton);
   }
-}
-
-async function shakeLeaves() {
-  clearMessages();
-  await stage.requestMotionOnGesture();
-  stage.triggerShake();
 }
 
 function fileToDataUrl(file) {
@@ -1124,9 +1116,19 @@ class FolioStage {
     this.canvas.addEventListener("pointerup", (event) => this.onPointerUp(event));
     this.canvas.addEventListener("pointercancel", (event) => this.onPointerUp(event));
     window.addEventListener(
+      "pointerdown",
+      () => {
+        // A normal tap is enough to unlock iOS motion permission. There is no
+        // extra visible button; afterwards physically shaking the phone drops
+        // the leaves just like stretching a finger through the canopy.
+        if (this.phase === "tree") this.requestMotionOnGesture();
+      },
+      { capture: true, passive: true },
+    );
+    window.addEventListener(
       "devicemotion",
       (event) => {
-        if (!["tree", "scatter"].includes(this.phase)) return;
+        if (this.phase !== "tree") return;
         const acceleration = event.accelerationIncludingGravity;
         if (!acceleration) return;
         const magnitude = Math.hypot(
@@ -1137,7 +1139,14 @@ class FolioStage {
         const now = performance.now();
         const difference = Math.abs(magnitude - (this.lastMagnitude || magnitude));
         this.lastMagnitude = magnitude;
-        if ((magnitude > 20 || difference > 8.5) && now - this.lastShake > 1300) {
+        const linear = event.acceleration;
+        const linearMagnitude = linear
+          ? Math.hypot(linear.x || 0, linear.y || 0, linear.z || 0)
+          : 0;
+        if (
+          (magnitude > 17 || difference > 6.5 || linearMagnitude > 7) &&
+          now - this.lastShake > 1300
+        ) {
           this.lastShake = now;
           this.scatterAll("shake");
         }
@@ -1167,7 +1176,6 @@ class FolioStage {
 
   onPointerDown(event) {
     if (!["tree", "scatter"].includes(this.phase)) return;
-    if (this.phase === "tree") this.requestMotionOnGesture();
     const position = this.pointerPosition(event);
     this.pointer.active = true;
     this.pointer.x = position.x;
@@ -1543,23 +1551,6 @@ class FolioStage {
         (this.effects.random() - 0.5) * 8 * this.effects.scatterPower;
       particle.vy = -4 - this.effects.random() * 8 * this.effects.scatterPower;
     }
-  }
-
-  triggerShake() {
-    if (this.phase === "whole") {
-      ui.editLayer.hidden = true;
-      ui.resultLayer.hidden = true;
-      ui.cardShell.classList.remove("flipped", "peek", "writing");
-      this.prepareEffects();
-      for (const particle of this.effects.particles) {
-        particle.x = particle.targetX;
-        particle.y = particle.targetY;
-        particle.color = particle.treeColor;
-      }
-      this.phase = "tree";
-      state.phase = "tree";
-    }
-    if (this.phase === "tree") this.scatterAll("shake");
   }
 
   startPhotoReturn() {
