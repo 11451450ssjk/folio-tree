@@ -742,6 +742,137 @@ function cardPayload() {
   };
 }
 
+function readUint32LittleEndian(bytes, offset) {
+  return (
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+function writeUint32LittleEndian(target, offset, value) {
+  target[offset] = value & 255;
+  target[offset + 1] = (value >>> 8) & 255;
+  target[offset + 2] = (value >>> 16) & 255;
+  target[offset + 3] = (value >>> 24) & 255;
+}
+
+function buildCompactCardBytes() {
+  const encoder = new TextEncoder();
+  const palette = (state.palette.length ? state.palette : SAMPLE_DEFS[0].palette).slice(0, 12);
+  const bytes = [0x46, 0x32, 1];
+  const aspect = Math.round(CARD_ASPECT * 10000);
+  bytes.push(aspect & 255, (aspect >>> 8) & 255);
+  const seedOffset = bytes.length;
+  bytes.push(0, 0, 0, 0);
+  writeUint32LittleEndian(bytes, seedOffset, state.seed >>> 0);
+  bytes.push(palette.length);
+  for (const color of palette) {
+    const [red, green, blue] = hexToRgb(color);
+    bytes.push(red, green, blue);
+  }
+
+  const appendText = (text, lengthBytes) => {
+    const encoded = encoder.encode(String(text || ""));
+    const length = Math.min(encoded.length, lengthBytes === 1 ? 255 : 65535);
+    if (lengthBytes === 1) bytes.push(length);
+    else bytes.push(length & 255, (length >>> 8) & 255);
+    for (let index = 0; index < length; index += 1) bytes.push(encoded[index]);
+  };
+  appendText(state.sample || "own", 1);
+  appendText(state.paper || "plain", 1);
+  appendText(state.to.trim().slice(0, 10), 1);
+  appendText(state.from.trim().slice(0, 10), 1);
+  appendText(state.message.trimEnd().slice(0, 200), 2);
+
+  // A 32 x 38 RGB565 thumbnail keeps the distinctive mosaic look while making
+  // the complete card only a few kilobytes instead of a multi-hundred-KB JPEG.
+  const width = 32;
+  const height = 38;
+  const thumbnail = document.createElement("canvas");
+  thumbnail.width = width;
+  thumbnail.height = height;
+  const context = thumbnail.getContext("2d");
+  context.imageSmoothingEnabled = true;
+  if (state.photoCanvas) context.drawImage(state.photoCanvas, 0, 0, width, height);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  bytes.push(width, height);
+  for (let offset = 0; offset < pixels.length; offset += 4) {
+    const red = pixels[offset] >>> 3;
+    const green = pixels[offset + 1] >>> 2;
+    const blue = pixels[offset + 2] >>> 3;
+    const packed = (red << 11) | (green << 5) | blue;
+    bytes.push(packed & 255, (packed >>> 8) & 255);
+  }
+  return new Uint8Array(bytes);
+}
+
+function decodeCompactCard(bytes) {
+  let offset = 3;
+  const aspectRaw = bytes[offset] | (bytes[offset + 1] << 8);
+  offset += 2;
+  const seed = readUint32LittleEndian(bytes, offset);
+  offset += 4;
+  const paletteCount = bytes[offset];
+  offset += 1;
+  const palette = [];
+  for (let index = 0; index < paletteCount; index += 1) {
+    palette.push(rgbToHex(bytes[offset], bytes[offset + 1], bytes[offset + 2]));
+    offset += 3;
+  }
+  const decoder = new TextDecoder();
+  const readText = (lengthBytes) => {
+    let length;
+    if (lengthBytes === 1) {
+      length = bytes[offset];
+      offset += 1;
+    } else {
+      length = bytes[offset] | (bytes[offset + 1] << 8);
+      offset += 2;
+    }
+    const value = decoder.decode(bytes.subarray(offset, offset + length));
+    offset += length;
+    return value;
+  };
+  const sample = readText(1);
+  const paper = readText(1);
+  const to = readText(1);
+  const from = readText(1);
+  const letter = readText(2);
+  const width = bytes[offset];
+  const height = bytes[offset + 1];
+  offset += 2;
+  const thumbnail = document.createElement("canvas");
+  thumbnail.width = width;
+  thumbnail.height = height;
+  const context = thumbnail.getContext("2d");
+  for (let row = 0; row < height; row += 1) {
+    for (let column = 0; column < width; column += 1) {
+      const packed = bytes[offset] | (bytes[offset + 1] << 8);
+      offset += 2;
+      const red = Math.round((((packed >>> 11) & 31) * 255) / 31);
+      const green = Math.round((((packed >>> 5) & 63) * 255) / 63);
+      const blue = Math.round(((packed & 31) * 255) / 31);
+      context.fillStyle = rgbToHex(red, green, blue);
+      context.fillRect(column, row, 1, 1);
+    }
+  }
+  return {
+    v: 1,
+    photo: thumbnail.toDataURL("image/png"),
+    aspect: aspectRaw / 10000,
+    paper,
+    palette,
+    sample,
+    letter,
+    to,
+    from,
+    seed,
+  };
+}
+
 async function encryptPayload(payload, keyBytes) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
@@ -778,8 +909,7 @@ async function buildShortLink() {
 }
 
 function buildPortableLink() {
-  const json = JSON.stringify(cardPayload());
-  const bytes = new TextEncoder().encode(json);
+  const bytes = buildCompactCardBytes();
   return `${location.href.split("#")[0]}#card=${bytesToBase64Url(bytes)}`;
 }
 
@@ -799,17 +929,66 @@ async function copyLink(value) {
   }
 }
 
+function isMobileDevice() {
+  return (
+    navigator.userAgentData?.mobile === true ||
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    (matchMedia("(pointer: coarse)").matches && navigator.maxTouchPoints > 0)
+  );
+}
+
+async function openNativeShare(url) {
+  if (typeof navigator.share !== "function") return false;
+  const data = {
+    title: "Folio · 有一棵树替我想你",
+    text: `给${state.to.trim() || "你"}：有一棵藏了话的树，想请你点开看看。`,
+    url,
+  };
+  if (typeof navigator.canShare === "function" && !navigator.canShare(data)) return false;
+  try {
+    await navigator.share(data);
+    showFloating("note", "已经打开分享，选择一个应用发给朋友吧", 2200);
+    return true;
+  } catch (error) {
+    if (error?.name === "AbortError") return true;
+    console.warn("native share failed", error);
+    return false;
+  }
+}
+
 async function shareCard() {
   if (state.shareState === "sending") return;
-  if (state.sentUrl) {
-    const copied = await copyLink(state.sentUrl);
+  const mobile = isMobileDevice();
+  let url = state.sentUrl;
+
+  // iOS and Android require navigator.share() to be reached synchronously from
+  // the tap. Building the compact URL is synchronous, so the share sheet opens
+  // before mobile browsers expire the user gesture.
+  if (!url && mobile) {
+    url = buildPortableLink();
+    state.sentUrl = url;
+    state.shareState = "sent";
+    showResultActions("sender");
+  }
+
+  if (url && mobile) {
+    const shared = await openNativeShare(url);
+    if (shared) return;
+    const copied = await copyLink(url);
     if (copied) showFloating("note", "链接已复制，发给朋友吧");
-    else showManualLink(state.sentUrl);
+    else showManualLink(url);
     return;
   }
+
+  if (url) {
+    const copied = await copyLink(url);
+    if (copied) showFloating("note", "链接已复制，发给朋友吧");
+    else showManualLink(url);
+    return;
+  }
+
   state.shareState = "sending";
   showResultActions("sender");
-  let url = "";
   try {
     url = await buildShortLink();
   } catch (error) {
@@ -1933,7 +2112,10 @@ async function bootReceiver() {
   if (portable) {
     try {
       const bytes = base64UrlToBytes(portable[1]);
-      const payload = JSON.parse(new TextDecoder().decode(bytes));
+      const payload =
+        bytes.length >= 2 && bytes[0] === 0x46 && bytes[1] === 0x32
+          ? decodeCompactCard(bytes)
+          : JSON.parse(new TextDecoder().decode(bytes));
       await loadPayload(payload, "portable");
     } catch (error) {
       ui.waiting.hidden = true;
